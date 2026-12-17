@@ -51,7 +51,7 @@ class SimCfg:
     terrain: str = "mix"  # mix: Holosoma's terrain_locomotion_mix (heightfield) | plane
     terrain_scale: float = 1.0  # Holosoma's terrain scale_factor (its MuJoCo Warp PPO runs need 0.5)
     foot: str = "capsules"  # capsules: Holosoma's MJCF soles | box: RL-X's box feet
-    preset: str = "ppo"  # ppo | fast_sac | blind_walk
+    preset: str = "ppo"  # ppo | fast_sac | blind_walk | blind_walk_v2
     sole_friction: bool = True  # friction randomization reaches the soles (Holosoma's MuJoCo backends: fixed 0.8)
     random_start: bool = False  # PPO's init_at_random_ep_len: initial episode counters uniform in [0, 1000)
     nconmax: int = 96  # contacts per world (the size of Holosoma's MuJoCo Warp contact pool)
@@ -110,7 +110,7 @@ class State(NamedTuple):
     avg_len: jax.Array  # () average episode length of the curriculum
     ep_sums: jax.Array  # (N, number of reward terms) running episode sums
     key: jax.Array  # random key, split anew in every step
-    velocity_ema: jax.Array | None = None  # (N, 3) blind_walk reward history, never an actor observation
+    velocity_ema: jax.Array | None = None  # (N, 3) for blind_walk, (N, 5) for V2, never an actor observation
 
 
 class Transition(NamedTuple):
@@ -141,6 +141,7 @@ class View(NamedTuple):
     soles: jax.Array  # (..., k) sole collider points over the terrain (radius included)
     height: jax.Array  # (...,) pelvis over the terrain
     sole_gap: jax.Array | None = None  # (...,) signed horizontal sole separation for blind_walk
+    torso_pitch: jax.Array | None = None  # (...,) torso_link forward pitch for blind_walk_v2
 
 
 def unflatten(qpos, qvel):
@@ -183,7 +184,8 @@ class Sim:
         self.reward_cfg = task.REWARD_PRESETS[c.preset]
         self.reward_names = task.reward_names(c.preset)
         self.curriculum_cfg = task.PPO_CURRICULUM if c.preset == "ppo" else task.FAST_SAC_CURRICULUM
-        self.blind_walk = c.preset == "blind_walk"
+        self.blind_walk = task.is_blind_walk(c.preset)
+        self.blind_walk_v2 = isinstance(self.reward_cfg, task.BlindWalkV2RewardCfg)
         if c.terrain == "mix":
             self.terrain = terrain_mod.generate(terrain_mod.TerrainCfg.scaled(c.terrain_scale, c.seed))
             self.heights = np.asarray(self.terrain.heights_m, np.float32)
@@ -216,9 +218,11 @@ class Sim:
         if self.blind_walk:
             # sole_gap_xy splits the endpoint array into left and right halves.
             assert np.array_equal(self.sole_frame, np.repeat([2, 3], len(self.sole_frame) // 2))
+        self.torso = m.body("robot_torso_link").id
+        if self.blind_walk_v2:
+            frames.append(self.torso)  # last frame, after the termination colliders
         self.kin = Kinematics(m, [m.body(b).name for b in frames])
         self.mass_ids = np.asarray([m.body(f"robot_{b}").id for b in task.MASS_BODIES])
-        self.torso = m.body("robot_torso_link").id
 
         self.mx = mjx.put_model(m, impl="warp")
         self.dx = mjx.make_data(m, impl="warp", naconmax=N * c.nconmax, njmax=c.njmax, naccdmax=N * (c.naccdmax or c.nconmax))
@@ -250,16 +254,17 @@ class Sim:
 
         soles = points(self.sole_local, self.sole_frame)
         gap = task.sole_gap_xy(rb.feet_R, soles, self.sole_radius) if self.blind_walk else None
+        pitch = task.torso_pitch(Rs[..., -1, :, :]) if self.blind_walk_v2 else None
         return View(rb, rb.foot_p[..., 2] - self.height(heights, rb.foot_p[..., 0], rb.foot_p[..., 1]),
                     clearance(points(self.coll_local, self.coll_frame), self.coll_radius), clearance(soles, self.sole_radius),
-                    p[..., 2] - self.height(heights, p[..., 0], p[..., 1]), gap)  # fmt: skip
+                    p[..., 2] - self.height(heights, p[..., 0], p[..., 1]), gap, pitch)  # fmt: skip
 
     def reward_parts(self, view, action, previous_action, cmd, phase, scale, velocity_ema):
         """One reward step shared by physics and differentiable imagination."""
         if self.blind_walk:
-            velocity_ema = task.filtered_velocity(view.robot, velocity_ema)
+            velocity_ema = task.filtered_velocity(view.robot, velocity_ema, include_heading=self.blind_walk_v2)
         terms = task.reward_terms(view.robot, view.foot_h, action, previous_action, cmd, phase,
-                                  velocity_ema=velocity_ema, sole_gap=view.sole_gap)
+                                  velocity_ema=velocity_ema, sole_gap=view.sole_gap, pitch=view.torso_pitch)
         return task.weighted(terms, self.reward_cfg, scale), velocity_ema
 
     # ------------------------------------------------------------------ setup
@@ -307,7 +312,7 @@ class Sim:
         s = State(data, world, jnp.zeros((N, task.ACTOR_DIM)), jnp.zeros((N, task.CRITIC_DIM)), jnp.zeros((N, J)), jnp.ones((N, J)),
                   jnp.ones((N, J)), zi, jnp.zeros((N, 3)), zf, jnp.zeros((N, 2)), jnp.zeros((N, 2)), zi, zi, zi,
                   jnp.asarray(c0.initial, jnp.float32), jnp.zeros((), jnp.float32), jnp.zeros((N, len(self.reward_names))), key,
-                  velocity_ema=jnp.zeros((N, 3)) if self.blind_walk else None)  # fmt: skip
+                  velocity_ema=jnp.zeros((N, 5 if self.blind_walk_v2 else 3)) if self.blind_walk else None)  # fmt: skip
         s = self._reset(s, jnp.ones((N,), bool), k_reset)
         # the penalty curriculum updates once here, as in Holosoma's reset_all, and once more in the step
         scale, avg_len = task.curriculum_step(self.curriculum_cfg, s.scale, s.avg_len, jnp.zeros((N,)), jnp.zeros((N,), bool), N)

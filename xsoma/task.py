@@ -1,8 +1,8 @@
 """Holosoma's G1 29-DoF velocity-tracking task (amazon-far/holosoma 79ba714, presets `g1_29dof` and `g1_29dof_fast_sac`)
 as pure JAX functions of the robot's state, shared by the simulator (`sim.py`) and by imagination in the world model.
 
-Every number below is Holosoma's; "spec N" cites section N of docs/holosoma_task.md, which cites Holosoma's source line by
-line. Joint order is Holosoma's config order, which is also the MJCF's joint order, so `q = qpos[7:]`. The constants of the
+The PPO and FastSAC presets follow Holosoma. The blind-walk presets extend their commands and rewards. "spec N" cites
+section N of docs/holosoma_task.md. Joint order matches the MJCF, so `q = qpos[7:]`. The constants of the
 task (PD gains, commands, rewards, penalty curriculum, randomization ranges, reset values) sit next to the functions that
 use them.
 
@@ -87,16 +87,33 @@ GAIT_FREQ = (0.8, 1.2)  # Hz: 1 / gait_period (a period of 1 s), plus or minus a
 STAND_PHASE = math.pi  # the gait phase of both feet while standing
 
 
+def _fast_walk_commands(cmd, group):
+    """V2 dedicates half of V1's full-range draws to level-heading translations."""
+    # The original uniform components supply independent magnitudes and a symmetric left/right sign.
+    x, y = cmd[:, 0] / CMD_RANGE, cmd[:, 1] / CMD_RANGE
+    forward = 0.6 + 0.4 * jnp.abs(x)
+    diagonal = jnp.copysign(0.15 + 0.40 * jnp.abs(y), y)
+    sideways = jnp.copysign(0.35 + 0.55 * jnp.abs(y), y)
+    g = group[:, 0]
+    # [0.50, 0.60) forward, [0.60, 0.70) diagonal, [0.70, 0.75) sideways, all with zero yaw.
+    vx = jnp.where(g < 0.70, forward, 0.0)
+    vy = jnp.where(g < 0.60, 0.0, jnp.where(g < 0.70, diagonal, sideways))
+    fast = jnp.stack((vx, vy, jnp.zeros_like(vx)), axis=-1)
+    return jnp.where((group >= 0.50) & (group < 0.75), fast, cmd)
+
+
 def sample_commands(key, n, preset="fast_sac"):
     """Draw n commands [vx, vy, wz] and gait frequencies; every resample redraws both (spec 5)."""
     kc, ks, kf = jax.random.split(key, 3)
     cmd = jax.random.uniform(kc, (n, 3), minval=-CMD_RANGE, maxval=CMD_RANGE)
     group = jax.random.uniform(ks, (n, 1))
-    if preset == "blind_walk":
-        # 20% stand, 15% slow forward/back, 10% slow sidestep, 5% slow turn, 50% full range.
+    if is_blind_walk(preset):
+        # Both versions keep 20% stand, 15% slow forward/back, 10% slow sidestep and 5% slow turn.
         axis = (group >= 0.35).astype(jnp.int32) + (group >= 0.45).astype(jnp.int32)
         slow = jnp.copysign(0.05 + 0.25 * jnp.abs(cmd) / CMD_RANGE, cmd)
         cmd = jnp.where(group < 0.50, jnp.where(jnp.arange(3) == axis, slow, 0.0), cmd)
+        if isinstance(REWARD_PRESETS[preset], BlindWalkV2RewardCfg):
+            cmd = _fast_walk_commands(cmd, group)
     cmd = jnp.where(group <= STAND_PROB, 0.0, cmd)
     return cmd, jax.random.uniform(kf, (n,), minval=GAIT_FREQ[0], maxval=GAIT_FREQ[1])
 
@@ -208,11 +225,28 @@ class BlindWalkRewardCfg(RewardCfg):
     tracking_slow: float = 0.5
 
 
+@dataclasses.dataclass(frozen=True)
+class BlindWalkV2RewardCfg(BlindWalkRewardCfg):
+    pelvis_forward_offset: float = -0.25
+    torso_forward_lean: float = -12.0
+    tracking_vy: float = 1.0
+    tracking_yaw_straight: float = 0.6
+
+
 PPO_REWARD = RewardCfg()
 FAST_SAC_REWARD = RewardCfg(alive=10.0)  # the presets differ only in the alive weight
 BLIND_WALK_REWARD = BlindWalkRewardCfg()
-REWARD_PRESETS = {"ppo": PPO_REWARD, "fast_sac": FAST_SAC_REWARD, "blind_walk": BLIND_WALK_REWARD}
-SCALED_TERMS = PENALTIES + ("lin_vel_z", "joint_vel", "feet_clearance_xy")
+BLIND_WALK_V2_REWARD = BlindWalkV2RewardCfg()
+REWARD_PRESETS = {
+    "ppo": PPO_REWARD, "fast_sac": FAST_SAC_REWARD,
+    "blind_walk": BLIND_WALK_REWARD, "blind_walk_v2": BLIND_WALK_V2_REWARD,
+}
+SCALED_TERMS = PENALTIES + ("lin_vel_z", "joint_vel", "feet_clearance_xy", "pelvis_forward_offset", "torso_forward_lean")
+
+
+def is_blind_walk(preset):
+    """All blind-walk tasks share the sole collision model and filtered velocity history."""
+    return isinstance(REWARD_PRESETS.get(preset), BlindWalkRewardCfg)
 
 
 def reward_names(preset):
@@ -235,10 +269,29 @@ def sole_gap_xy(feet_R, points, radii):
     return gaps.max(-1)
 
 
-def filtered_velocity(robot, previous):
-    """Smooth measured vx, vy and yaw rate over ~0.2 s for the precision reward only."""
+def _heading_xy(R):
+    """Unit forward vector projected onto the ground, with a guard for a vertical pelvis axis."""
+    forward = R[..., :2, 0]
+    return forward * jax.lax.rsqrt(jnp.maximum(jnp.sum(forward**2, axis=-1, keepdims=True), 1e-8))
+
+
+def heading_motion(robot):
+    """Horizontal leftward speed and heading rate, matching Play even for a tilted pelvis."""
+    R = robot.R
+    forward = _heading_xy(R)
+    vy = forward[..., 0] * robot.v[..., 1] - forward[..., 1] * robot.v[..., 0]
+    # Derivative of atan2(R[1,0], R[0,0]) with angular velocity expressed in the pelvis frame.
+    xy2 = jnp.sum(R[..., :2, 0] ** 2, axis=-1)
+    yaw_rate = jnp.sum(R[..., 2, 1:] * robot.w[..., 1:], axis=-1) / jnp.maximum(xy2, 1e-8)
+    return jnp.stack((vy, yaw_rate), axis=-1)
+
+
+def filtered_velocity(robot, previous, *, include_heading=False):
+    """Keep V1's three body-frame channels. V2 appends horizontal Vy and heading rate, also with a 0.2 s EMA."""
     v_b = jnp.einsum("nji,nj->ni", robot.R, robot.v)
     measured = jnp.concatenate((v_b[:, :2], robot.w[:, 2:3]), axis=-1)
+    if include_heading:
+        measured = jnp.concatenate((measured, heading_motion(robot)), axis=-1)
     return previous + (1.0 - math.exp(-DT / 0.2)) * (measured - previous)
 
 
@@ -284,6 +337,35 @@ def _blind_walk_terms(robot, foot_heights, cmd, phase, velocity_ema, sole_gap, l
     }
 
 
+def pelvis_forward_offset(robot):
+    """Signed distance in meters from the ankle midpoint to the pelvis along its horizontal heading."""
+    delta = robot.p[..., :2] - robot.feet_p[..., :2].mean(axis=-2)
+    return jnp.sum(delta * _heading_xy(robot.R), axis=-1)
+
+
+def torso_pitch(torso_R):
+    """Forward pitch of torso_link in radians, positive when its forward axis points down."""
+    horizontal = jnp.sqrt(jnp.sum(torso_R[..., :2, 0] ** 2, axis=-1) + 1e-8)
+    return jnp.arctan2(-torso_R[..., 2, 0], horizontal)
+
+
+def _blind_walk_v2_terms(robot, cmd, velocity_ema, pitch):
+    # Keep low-speed behavior. Ramp the new tracking terms to full weight from 0.3 to 0.6 m/s.
+    speed = jnp.linalg.norm(cmd[:, :2], axis=-1)
+    moving = _smoothstep((speed - 0.3) / 0.3)
+    forward = _smoothstep((cmd[:, 0] - 0.3) / 0.3)
+    straight = 1.0 - _smoothstep(jnp.abs(cmd[:, 2]) / 0.10)
+    allowance = 0.03 + 0.07 * jnp.clip(cmd[:, 0], 0.0, 1.0)
+    excess = jnp.maximum(pelvis_forward_offset(robot) - allowance, 0.0)
+    vy, yaw_rate = velocity_ema[:, 3], velocity_ema[:, 4]
+    return {
+        "pelvis_forward_offset": forward * jnp.square(excess / 0.10),
+        "torso_forward_lean": jnp.square(jnp.maximum(pitch - math.radians(4.0), 0.0)),
+        "tracking_vy": moving * jnp.exp(-jnp.square((vy - cmd[:, 1]) / 0.18)),
+        "tracking_yaw_straight": moving * straight * jnp.exp(-jnp.square(yaw_rate / 0.10)),
+    }
+
+
 def foot_separation(robot):
     """Signed left minus right ankle displacement along the pelvis heading and to its left."""
     yaw = jnp.arctan2(robot.R[:, 1, 0], robot.R[:, 0, 0])
@@ -292,7 +374,7 @@ def foot_separation(robot):
     return jnp.cos(yaw) * dx + jnp.sin(yaw) * dy, jnp.cos(yaw) * dy - jnp.sin(yaw) * dx
 
 
-def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase, *, velocity_ema=None, sole_gap=None):
+def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase, *, velocity_ema=None, sole_gap=None, pitch=None):
     """Unweighted terms of one step. foot_heights (N, 2): foot contact points over the terrain; phase / cmd: the ones the
     policy observed when it chose `a` (spec 6, timing)."""
     v_b = jnp.einsum("nji,nj->ni", robot.R, robot.v)  # velocity in the pelvis frame
@@ -308,7 +390,9 @@ def reward_terms(robot: Robot, foot_heights, a, a_prev, cmd, phase, *, velocity_
         "alive": jnp.ones(robot.q.shape[0]),
     }
     if velocity_ema is not None:
-        terms.update(_blind_walk_terms(robot, foot_heights, cmd, phase, velocity_ema, sole_gap, lateral, stride))
+        terms.update(_blind_walk_terms(robot, foot_heights, cmd, phase, velocity_ema[:, :3], sole_gap, lateral, stride))
+        if pitch is not None:
+            terms.update(_blind_walk_v2_terms(robot, cmd, velocity_ema, pitch))
         # Keep a finite derivative for a perfectly level sole.
         terms["feet_ori"] = jnp.sqrt(jnp.sum(g_feet[..., :2] ** 2, axis=-1) + 1e-8).sum(-1)
     else:

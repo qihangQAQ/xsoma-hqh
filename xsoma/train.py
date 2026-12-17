@@ -46,7 +46,7 @@ class Config:
     terrain: str = "mix"  # mix: Holosoma's terrain_locomotion_mix | plane
     terrain_scale: float = 0.5  # Holosoma's terrain scale factor; 0.5 as in its MuJoCo Warp runs (1.0 trains too, see scene.py)
     foot: str = "capsules"  # capsules: Holosoma's MJCF soles | box: one box per sole
-    preset: str = "fast_sac"  # fast_sac | ppo | blind_walk (arm swing, sole contacts and precision commands)
+    preset: str = "fast_sac"  # fast_sac | ppo | blind_walk | blind_walk_v2
     sole_friction: int = 1  # friction randomization reaches the soles (Holosoma's MuJoCo backends keep them at 0.8)
     random_start: int = 1  # episode counters start uniform in [0, 1000), so episodes end at different times (as Holosoma's PPO)
     # schedule

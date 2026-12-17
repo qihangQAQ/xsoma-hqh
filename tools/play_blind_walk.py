@@ -1,6 +1,7 @@
 """Drive one G1 on flat ground with an XSoma policy in native MuJoCo.
 
     python tools/play_blind_walk.py
+    python tools/play_blind_walk.py --run runs/g1_blind_walk_v2
     python tools/play_blind_walk.py --run runs/g1_blind_walk
     python tools/play_blind_walk.py --run runs/g1_mix_2048
     python tools/play_blind_walk.py --ckpt runs/g1_mix_2048/ckpt/0001.npz
@@ -32,7 +33,7 @@ from xsoma.rot import quat_to_mat  # noqa: E402
 
 # Forward and left in m/s, counterclockwise yaw in rad/s.
 KEY_COMMANDS = {
-    glfw.KEY_W: (1.0, 0.0, 0.0),
+    glfw.KEY_W: (0.2, 0.0, 0.0),
     glfw.KEY_S: (-0.6, 0.0, 0.0),
     glfw.KEY_A: (0.0, 0.5, 0.0),
     glfw.KEY_D: (0.0, -0.5, 0.0),
@@ -95,7 +96,7 @@ class BlindWalkPlayback:
     def __init__(self, checkpoint):
         self.params = evaluate.load_policy(checkpoint, which="avg")
         config = evaluate.checkpoint_config(checkpoint)
-        self.model = flat_model(foot=config.get("foot", "capsules"), foot_collision=config.get("preset") == "blind_walk")
+        self.model = flat_model(foot=config.get("foot", "capsules"), foot_collision=task.is_blind_walk(config.get("preset")))
         joints = tuple(self.model.joint(i).name.removeprefix("robot_").removesuffix("_joint")
                        for i in range(1, self.model.njnt))
         if joints != task.DOF or not np.array_equal(self.model.actuator_trnid[:, 0], np.arange(1, task.J + 1)):

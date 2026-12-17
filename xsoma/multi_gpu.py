@@ -51,7 +51,7 @@ STOP = object()  # tells the actor's thread to end
 
 
 def start_keys(cfg):
-    return START_KEYS + ("velocity_ema",) if cfg.preset == "blind_walk" else START_KEYS
+    return START_KEYS + ("velocity_ema",) if task.is_blind_walk(cfg.preset) else START_KEYS
 
 
 # ---------------------------------------------------------------- packing

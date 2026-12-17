@@ -10,6 +10,7 @@ fall (`success`), and the mean velocity-tracking errors while the robot is alive
     python -m xsoma.evaluate <run dir or checkpoint> [...] [--n 2048] [--scale 0.5] [--sole_friction 0] [--preset fast_sac]
 
 Use one preset for both policies in a comparison. blind_walk includes slow commands, sole-to-sole contacts and gait metrics.
+blind_walk_v2 also measures posture and tracking on straight, diagonal and sideways commands after one second to settle.
 
 A run directory is evaluated checkpoint by checkpoint (XSoma: ckpt/*.npz; Holosoma: hs/**/model_*.npz), each with its wall-clock
 time since the run's launch, and the records are appended to <run>/eval.jsonl. The defaults are the setting that Holosoma's
@@ -46,7 +47,8 @@ def evaluate(sim: Sim, act, key, steps: int = task.MAX_EPISODE + 2, *, walk_metr
         s1, tr = sim.step(s, act(s.obs))
         live = ~ended  # the env's first episode is still running; what happens after its reset does not count
         sums = sums + jnp.where(live[:, None], tr.parts, 0.0)
-        R = sim.view(tr.qpos1, tr.qvel1, s.world.heights).robot  # the robot after the physics, before any reset
+        view = sim.view(tr.qpos1, tr.qvel1, s.world.heights)  # after physics, before any reset
+        R = view.robot
         v_b = jnp.einsum("nji,nj->ni", R.R, R.v)
         err_v = err_v + jnp.where(live, jnp.linalg.norm(s.cmd[:, :2] - v_b[:, :2], axis=-1), 0.0)
         err_w = err_w + jnp.where(live, jnp.abs(s.cmd[:, 2] - R.w[:, 2]), 0.0)
@@ -67,6 +69,20 @@ def evaluate(sim: Sim, act, key, steps: int = task.MAX_EPISODE + 2, *, walk_metr
             slow_error = jnp.linalg.norm(s.velocity_ema[:, :2] - s.cmd[:, :2], axis=-1)
             metrics = (moving.sum(), jnp.where(moving, width, 0.0).sum(), (moving & (width < 0)).sum(),
                        slow.sum(), jnp.where(slow, slow_error, 0.0).sum())
+            if sim.blind_walk_v2:
+                steady = live & settled & ~tr.diverged & (s.cmd[:, 2] == 0)
+                straight = steady & (s.cmd[:, 0] >= 0.6) & (s.cmd[:, 1] == 0)
+                lateral = steady & (speed > 0.3) & (s.cmd[:, 1] != 0)
+                vy, yaw_rate = s.velocity_ema[:, 3], s.velocity_ema[:, 4]
+                metrics += (
+                    straight.sum(),
+                    jnp.where(straight, task.pelvis_forward_offset(R), 0.0).sum(),
+                    jnp.where(straight, jnp.rad2deg(view.torso_pitch), 0.0).sum(),
+                    jnp.where(straight, jnp.abs(vy), 0.0).sum(),
+                    jnp.where(straight, jnp.abs(yaw_rate), 0.0).sum(),
+                    lateral.sum(),
+                    jnp.where(lateral, jnp.abs(vy - s.cmd[:, 1]), 0.0).sum(),
+                )
         return (s1, sums, ended | end, length, fell, err_v, err_w, alive_steps), metrics
 
     z = jnp.zeros((N,))
@@ -175,12 +191,21 @@ def run_all(sim: Sim, jobs, seed=1, which="avg", out=None):
                "len": float(length.mean()), "success": float(1 - fell.mean()), "ended": float(ended.mean()), "err_v": float(ev.mean()),
                "err_w": float(ew.mean()), "preset": sim.cfg.preset, **{f"rew_{k}": float(v) for k, v in zip(sim.reward_names, rew)}}  # fmt: skip
         if sim.blind_walk:
-            moving, width, crossed, slow, error = extra[0]
+            moving, width, crossed, slow, error, *fast = extra[0]
             if moving:
                 rec["mean_step_width_m"] = float(width / moving)
                 rec["crossed_fraction"] = float(crossed / moving)
             if slow:
                 rec["slow_ema_err_v"] = float(error / slow)
+            if fast:
+                straight, offset, pitch, vy, yaw_rate, lateral, vy_error = fast
+                if straight:
+                    rec["straight_pelvis_offset_m"] = float(offset / straight)
+                    rec["straight_torso_pitch_deg"] = float(pitch / straight)
+                    rec["straight_ema_abs_vy"] = float(vy / straight)
+                    rec["straight_ema_abs_yaw_rate"] = float(yaw_rate / straight)
+                if lateral:
+                    rec["lateral_ema_err_vy"] = float(vy_error / lateral)
         if run and out:
             with open(os.path.join(run, out + ".jsonl"), "a") as f:
                 f.write(json.dumps(rec) + "\n")
